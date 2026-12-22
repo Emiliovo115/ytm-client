@@ -74,6 +74,20 @@ pub enum ClientError {
 
     #[error("volume must be between 0 and 100 (got {0})")]
     InvalidVolume(u8),
+
+    #[error(
+        "YouTube Music cookies file not found at '{0}'. Export your Cookie header from music.youtube.com into cookies.txt (or pass --cookies <path> / set YTM_COOKIES_PATH)."
+    )]
+    YtmCookieFileMissing(String),
+
+    #[error("YouTube Music authentication error: {0}")]
+    YtmAuthError(String),
+
+    #[error("YouTube Music API returned HTTP 429 Too Many Requests; please wait before retrying")]
+    YtmRateLimited,
+
+    #[error("YouTube Music API error: {0}")]
+    YtmApiError(String),
 }
 
 #[cfg(test)]

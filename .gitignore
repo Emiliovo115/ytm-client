@@ -2,6 +2,7 @@
 /target
 
 # Auth, cookies, and secrets (never commit to public repo)
+cookie.txt
 cookies.txt
 *.cookies
 browser.json

@@ -1,10 +1,10 @@
 use crate::error::ClientError;
 
-/// Validates a YouTube video ID so it can safely be embedded in a watch URL.
+/// Validates a YouTube video ID (11 ASCII alphanumeric, `-`, or `_` characters)
+/// so it can safely be embedded in a watch URL.
 pub fn validate_video_id(video_id: &str) -> Result<&str, ClientError> {
     let trimmed = video_id.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 64
+    if trimmed.len() != 11
         || !trimmed
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
@@ -34,8 +34,10 @@ mod tests {
     fn rejects_invalid_video_ids() {
         assert!(validate_video_id("").is_err());
         assert!(validate_video_id("   ").is_err());
+        assert!(validate_video_id("8").is_err());
+        assert!(validate_video_id("short").is_err());
         assert!(validate_video_id("https://youtube.com/watch?v=dQw4w9WgXcQ").is_err());
-        assert!(validate_video_id("abc def").is_err());
+        assert!(validate_video_id("abc def1234").is_err());
     }
 
     #[test]
