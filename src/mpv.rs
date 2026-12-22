@@ -22,12 +22,26 @@ const MPV_GRACEFUL_QUIT_TIMEOUT: Duration = Duration::from_secs(2);
 const ERROR_FILE_NOT_FOUND: i32 = 2;
 const ERROR_PIPE_BUSY: i32 = 231;
 
+const OBS_PAUSE: u64 = 1;
+const OBS_VOLUME: u64 = 2;
+const OBS_DURATION: u64 = 3;
+const OBS_TIME_POS: u64 = 4;
+
 static PIPE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 type PendingReplies = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
 
+/// Observed `mpv` property updates delivered over JSON IPC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MpvProperty {
+    Pause(bool),
+    Volume(u8),
+    Duration(Option<u64>),
+    TimePos(Option<u64>),
+}
+
 /// Asynchronous events emitted by `mpv` over JSON IPC.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MpvEvent {
     StartFile {
         playlist_entry_id: Option<i64>,
@@ -43,6 +57,7 @@ pub enum MpvEvent {
         level: String,
         text: String,
     },
+    PropertyChange(MpvProperty),
     Shutdown,
     Disconnected,
 }
@@ -113,12 +128,41 @@ impl MpvClient {
             is_shutdown: false,
         };
 
-        // Subscribe to mpv/FFmpeg log messages at `info` level so HTTP 403/429
-        // errors encountered while opening or streaming URLs are reported over IPC.
-        if let Err(err) = client
-            .send_command(&[json!("request_log_messages"), json!("info")])
-            .await
-        {
+        // Subscribe to mpv/ytdl_hook/curl log messages at `info` level and observe
+        // core playback properties over IPC.
+        let init_result = async {
+            client
+                .send_command(&[json!("request_log_messages"), json!("info")])
+                .await?;
+            client
+                .send_command(&[json!("observe_property"), json!(OBS_PAUSE), json!("pause")])
+                .await?;
+            client
+                .send_command(&[
+                    json!("observe_property"),
+                    json!(OBS_VOLUME),
+                    json!("volume"),
+                ])
+                .await?;
+            client
+                .send_command(&[
+                    json!("observe_property"),
+                    json!(OBS_DURATION),
+                    json!("duration"),
+                ])
+                .await?;
+            client
+                .send_command(&[
+                    json!("observe_property"),
+                    json!(OBS_TIME_POS),
+                    json!("time-pos"),
+                ])
+                .await?;
+            Ok::<(), ClientError>(())
+        }
+        .await;
+
+        if let Err(err) = init_result {
             client.shutdown().await;
             return Err(err);
         }
@@ -160,6 +204,21 @@ impl MpvClient {
             return Err(ClientError::InvalidVolume(volume));
         }
         self.send_command(&[json!("set_property"), json!("volume"), json!(volume)])
+            .await?;
+        Ok(())
+    }
+
+    /// Seeks relative to the current playback position (positive = forward, negative = backward).
+    pub async fn seek_relative(&self, seconds: f64) -> Result<(), ClientError> {
+        self.send_command(&[json!("seek"), json!(seconds), json!("relative")])
+            .await?;
+        Ok(())
+    }
+
+    /// Seeks to an absolute timestamp in seconds.
+    pub async fn seek_absolute(&self, seconds: f64) -> Result<(), ClientError> {
+        let clamped = seconds.max(0.0);
+        self.send_command(&[json!("seek"), json!(clamped), json!("absolute")])
             .await?;
         Ok(())
     }
@@ -307,6 +366,7 @@ async fn ipc_reader_loop(
     event_tx: mpsc::UnboundedSender<MpvEvent>,
 ) {
     let mut lines = BufReader::new(read_half).lines();
+    let mut last_time_pos: Option<Option<u64>> = None;
 
     while let Ok(Some(line)) = lines.next_line().await {
         let trimmed = line.trim();
@@ -341,6 +401,15 @@ async fn ipc_reader_loop(
         if let Some(event_name) = msg.get("event").and_then(Value::as_str)
             && let Some(event) = parse_mpv_event(event_name, &msg)
         {
+            // Deduplicate `time-pos` to integer-second transitions so audio-frame
+            // frequency updates (~30-50 Hz) don't flood the event channel.
+            if let MpvEvent::PropertyChange(MpvProperty::TimePos(sec)) = &event {
+                if last_time_pos == Some(*sec) {
+                    continue;
+                }
+                last_time_pos = Some(*sec);
+            }
+
             let _ = event_tx.send(event);
         }
     }
@@ -388,7 +457,74 @@ fn parse_mpv_event(event_name: &str, msg: &Value) -> Option<MpvEvent> {
                 .unwrap_or_default()
                 .to_string(),
         }),
+        "property-change" => parse_property_change(msg).map(MpvEvent::PropertyChange),
         "shutdown" => Some(MpvEvent::Shutdown),
         _ => None,
+    }
+}
+
+fn parse_property_change(msg: &Value) -> Option<MpvProperty> {
+    let id = msg.get("id").and_then(Value::as_u64)?;
+    let data = msg.get("data");
+
+    match id {
+        OBS_PAUSE => data.and_then(Value::as_bool).map(MpvProperty::Pause),
+        OBS_VOLUME => data
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+            .map(|v| MpvProperty::Volume(v.round().clamp(0.0, 100.0) as u8)),
+        OBS_DURATION => match data {
+            None | Some(Value::Null) => Some(MpvProperty::Duration(None)),
+            Some(val) => val
+                .as_f64()
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(|v| MpvProperty::Duration(Some(v.round() as u64))),
+        },
+        OBS_TIME_POS => match data {
+            None | Some(Value::Null) => Some(MpvProperty::TimePos(None)),
+            Some(val) => val
+                .as_f64()
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(|v| MpvProperty::TimePos(Some(v.floor() as u64))),
+        },
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_property_change_events() {
+        let pause_msg = json!({"event": "property-change", "id": OBS_PAUSE, "name": "pause", "data": true});
+        assert_eq!(
+            parse_mpv_event("property-change", &pause_msg),
+            Some(MpvEvent::PropertyChange(MpvProperty::Pause(true)))
+        );
+
+        let vol_msg = json!({"event": "property-change", "id": OBS_VOLUME, "name": "volume", "data": 72.6});
+        assert_eq!(
+            parse_mpv_event("property-change", &vol_msg),
+            Some(MpvEvent::PropertyChange(MpvProperty::Volume(73)))
+        );
+
+        let dur_msg = json!({"event": "property-change", "id": OBS_DURATION, "name": "duration", "data": 214.7});
+        assert_eq!(
+            parse_mpv_event("property-change", &dur_msg),
+            Some(MpvEvent::PropertyChange(MpvProperty::Duration(Some(215))))
+        );
+
+        let pos_msg = json!({"event": "property-change", "id": OBS_TIME_POS, "name": "time-pos", "data": 42.9});
+        assert_eq!(
+            parse_mpv_event("property-change", &pos_msg),
+            Some(MpvEvent::PropertyChange(MpvProperty::TimePos(Some(42))))
+        );
+
+        let cleared_pos = json!({"event": "property-change", "id": OBS_TIME_POS, "name": "time-pos"});
+        assert_eq!(
+            parse_mpv_event("property-change", &cleared_pos),
+            Some(MpvEvent::PropertyChange(MpvProperty::TimePos(None)))
+        );
     }
 }
