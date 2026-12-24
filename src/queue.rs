@@ -35,6 +35,23 @@ impl Track {
     }
 }
 
+/// Formats an optional duration/timestamp in seconds as `mm:ss`, `h:mm:ss`, or `--:--`.
+pub fn format_duration(secs: Option<u64>) -> String {
+    match secs {
+        None => "--:--".to_string(),
+        Some(total) => {
+            let hours = total / 3600;
+            let mins = (total % 3600) / 60;
+            let secs = total % 60;
+            if hours > 0 {
+                format!("{hours}:{mins:02}:{secs:02}")
+            } else {
+                format!("{mins:02}:{secs:02}")
+            }
+        }
+    }
+}
+
 /// Ordered playback queue without shuffle or repeat.
 #[derive(Debug, Default, Clone)]
 pub struct Queue {
@@ -190,5 +207,13 @@ mod tests {
         assert_eq!(q.select(1).unwrap().video_id, "bbb22222222");
         assert_eq!(q.select(5), None);
         assert_eq!(q.current_index(), Some(1));
+    }
+
+    #[test]
+    fn formats_duration_values() {
+        assert_eq!(format_duration(None), "--:--");
+        assert_eq!(format_duration(Some(0)), "00:00");
+        assert_eq!(format_duration(Some(65)), "01:05");
+        assert_eq!(format_duration(Some(3661)), "1:01:01");
     }
 }

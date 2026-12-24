@@ -1,0 +1,534 @@
+import { Button, LineEdit, ListView, Slider } from "std-widgets.slint";
+
+export struct TrackRow {
+    display_label: string,
+    duration: string,
+    is_active: bool,
+}
+
+export struct PlaylistRow {
+    id: string,
+    title: string,
+    track_count: string,
+    is_active: bool,
+}
+
+export component AppWindow inherits Window {
+    title: "YTM Client";
+    preferred-width: 960px;
+    preferred-height: 640px;
+    min-width: 720px;
+    min-height: 480px;
+    background: #141418;
+
+    // Library & queue data models
+    in property <[PlaylistRow]> playlists;
+    in property <[TrackRow]> search_results;
+    in property <[TrackRow]> queue_tracks;
+
+    // Navigation & search state (0 = Queue, 1 = Search)
+    in-out property <int> active_tab: 0;
+    in-out property <string> search_query: "";
+    in property <bool> is_searching: false;
+    in property <bool> is_loading_playlists: false;
+    in property <string> status_message: "";
+    in property <bool> status_is_error: false;
+
+    // Now Playing state
+    in property <string> now_playing_label: "Nothing playing";
+    in property <string> playback_status: "Idle";
+    in property <bool> is_paused: false;
+    in property <bool> has_track: false;
+    in property <bool> can_prev: false;
+    in property <bool> can_next: false;
+    in-out property <bool> is_seeking: false;
+    in-out property <float> position_secs: 0;
+    in property <float> duration_secs: 0;
+    in property <string> position_text: "--:--";
+    in property <string> duration_text: "--:--";
+    in-out property <float> volume: 100;
+    in property <string> volume_text: "100%";
+
+    // Callbacks into Rust/Tokio backend
+    callback refresh_playlists();
+    callback select_playlist(string);
+    callback submit_search(string);
+    callback play_search_result(int);
+    callback queue_search_result(int);
+    callback select_queue_track(int);
+    callback toggle_play_pause();
+    callback prev_track();
+    callback next_track();
+    callback preview_seek(float);
+    callback seek_to(float);
+    callback change_volume(float);
+
+    VerticalLayout {
+        spacing: 0px;
+
+        // Upper workspace: Sidebar (Playlists) + Main Content (Search / Queue)
+        HorizontalLayout {
+            vertical-stretch: 1;
+            spacing: 0px;
+
+            // Left Sidebar: Playlists
+            Rectangle {
+                width: 240px;
+                background: #1a1a20;
+
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 10px;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: space-between;
+
+                        Text {
+                            text: "Playlists";
+                            color: #f0f0f5;
+                            font-size: 15px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+
+                        Button {
+                            text: root.is_loading_playlists ? "..." : "Refresh";
+                            enabled: !root.is_loading_playlists;
+                            clicked => {
+                                root.refresh_playlists();
+                            }
+                        }
+                    }
+
+                    if root.playlists.length == 0: Text {
+                        text: root.is_loading_playlists ? "Loading playlists..." : "No playlists loaded.\nClick Refresh with cookies.txt.";
+                        color: #8c8c9a;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+
+                    ListView {
+                        vertical-stretch: 1;
+
+                        for pl in root.playlists: Rectangle {
+                            height: 46px;
+                            border-radius: 6px;
+                            background: pl.is_active ? #2d3748 : (pl_touch.has-hover ? #25252e : transparent);
+
+                            pl_touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.select_playlist(pl.id);
+                                }
+                            }
+
+                            VerticalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                alignment: center;
+                                spacing: 2px;
+
+                                Text {
+                                    text: pl.title;
+                                    color: pl.is_active ? #ffffff : #e2e2ea;
+                                    font-size: 13px;
+                                    font-weight: pl.is_active ? 700 : 500;
+                                    overflow: elide;
+                                }
+
+                                if pl.track_count != "": Text {
+                                    text: pl.track_count;
+                                    color: #8c8c9a;
+                                    font-size: 11px;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Vertical divider
+            Rectangle {
+                width: 1px;
+                background: #2a2a34;
+            }
+
+            // Main Panel: Search bar + Tabs + Queue/Search list + Status banner
+            Rectangle {
+                horizontal-stretch: 1;
+                background: #141418;
+
+                VerticalLayout {
+                    padding: 14px;
+                    spacing: 12px;
+
+                    // Search Bar
+                    HorizontalLayout {
+                        spacing: 8px;
+
+                        LineEdit {
+                            horizontal-stretch: 1;
+                            placeholder-text: "Search YouTube Music songs...";
+                            text <=> root.search_query;
+                            accepted(text) => {
+                                root.active_tab = 1;
+                                root.submit_search(text);
+                            }
+                        }
+
+                        Button {
+                            text: root.is_searching ? "Searching..." : "Search";
+                            enabled: !root.is_searching;
+                            clicked => {
+                                root.active_tab = 1;
+                                root.submit_search(root.search_query);
+                            }
+                        }
+                    }
+
+                    // View Tabs: Queue vs Search Results
+                    HorizontalLayout {
+                        spacing: 8px;
+
+                        Button {
+                            text: "Queue (" + root.queue_tracks.length + ")";
+                            primary: root.active_tab == 0;
+                            clicked => {
+                                root.active_tab = 0;
+                            }
+                        }
+
+                        Button {
+                            text: "Search Results (" + root.search_results.length + ")";
+                            primary: root.active_tab == 1;
+                            clicked => {
+                                root.active_tab = 1;
+                            }
+                        }
+                    }
+
+                    // Optional Status / Alert Banner
+                    if root.status_message != "": Rectangle {
+                        min-height: 30px;
+                        border-radius: 6px;
+                        background: root.status_is_error ? #3c1f24 : #202430;
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            padding-top: 6px;
+                            padding-bottom: 6px;
+
+                            Text {
+                                text: root.status_message;
+                                color: root.status_is_error ? #ffb4bc : #b8c7e0;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+
+                    // Tab 0: Current Queue
+                    if root.active_tab == 0: VerticalLayout {
+                        vertical-stretch: 1;
+                        spacing: 6px;
+
+                        if root.queue_tracks.length == 0: Rectangle {
+                            vertical-stretch: 1;
+
+                            Text {
+                                text: "Queue is empty.\nSelect a playlist on the left or search for a song above.";
+                                color: #8c8c9a;
+                                font-size: 13px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        if root.queue_tracks.length > 0: ListView {
+                            vertical-stretch: 1;
+
+                            for item[idx] in root.queue_tracks: Rectangle {
+                                height: 40px;
+                                border-radius: 6px;
+                                background: item.is_active ? #24344d : (q_touch.has-hover ? #1f1f27 : transparent);
+
+                                q_touch := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => {
+                                        root.select_queue_track(idx);
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 12px;
+                                    spacing: 10px;
+
+                                    Text {
+                                        width: 28px;
+                                        text: item.is_active ? ">" : (idx + 1);
+                                        color: item.is_active ? #63b3ed : #7c7c8c;
+                                        font-size: 13px;
+                                        font-weight: item.is_active ? 700 : 400;
+                                        vertical-alignment: center;
+                                    }
+
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: item.display_label;
+                                        color: item.is_active ? #ffffff : #e2e2ea;
+                                        font-size: 13px;
+                                        font-weight: item.is_active ? 700 : 400;
+                                        overflow: elide;
+                                        vertical-alignment: center;
+                                    }
+
+                                    Text {
+                                        text: item.duration;
+                                        color: #8c8c9a;
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Tab 1: Search Results
+                    if root.active_tab == 1: VerticalLayout {
+                        vertical-stretch: 1;
+                        spacing: 6px;
+
+                        if root.search_results.length == 0: Rectangle {
+                            vertical-stretch: 1;
+
+                            Text {
+                                text: root.is_searching ? "Searching YouTube Music..." : "No search results yet. Enter a query above and press Search.";
+                                color: #8c8c9a;
+                                font-size: 13px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        if root.search_results.length > 0: ListView {
+                            vertical-stretch: 1;
+
+                            for item[idx] in root.search_results: Rectangle {
+                                height: 44px;
+                                border-radius: 6px;
+                                background: sr_touch.has-hover ? #1f1f27 : transparent;
+
+                                sr_touch := TouchArea {
+                                    clicked => {
+                                        root.play_search_result(idx);
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 10px;
+                                    spacing: 8px;
+
+                                    Text {
+                                        width: 24px;
+                                        text: (idx + 1) + ".";
+                                        color: #7c7c8c;
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                    }
+
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: item.display_label;
+                                        color: #e6e6ee;
+                                        font-size: 13px;
+                                        overflow: elide;
+                                        vertical-alignment: center;
+                                    }
+
+                                    Text {
+                                        text: item.duration;
+                                        color: #8c8c9a;
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                    }
+
+                                    Button {
+                                        text: "Play";
+                                        clicked => {
+                                            root.play_search_result(idx);
+                                        }
+                                    }
+
+                                    Button {
+                                        text: "+ Queue";
+                                        clicked => {
+                                            root.queue_search_result(idx);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Horizontal divider above Now Playing bar
+        Rectangle {
+            height: 1px;
+            background: #2a2a34;
+        }
+
+        // Bottom Now Playing Bar
+        Rectangle {
+            height: 92px;
+            background: #1b1b22;
+
+            VerticalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                padding-top: 8px;
+                padding-bottom: 8px;
+                spacing: 6px;
+
+                // Row 1: Track Info + Transport + Volume
+                HorizontalLayout {
+                    spacing: 14px;
+
+                    // Active Track & Status
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        spacing: 2px;
+
+                        Text {
+                            text: root.now_playing_label;
+                            color: #ffffff;
+                            font-size: 14px;
+                            font-weight: 700;
+                            overflow: elide;
+                        }
+
+                        Text {
+                            text: root.playback_status;
+                            color: #9aa0b0;
+                            font-size: 11px;
+                            overflow: elide;
+                        }
+                    }
+
+                    // Transport Controls
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: center;
+
+                        Button {
+                            text: "Prev";
+                            enabled: root.can_prev;
+                            clicked => {
+                                root.prev_track();
+                            }
+                        }
+
+                        Button {
+                            text: root.is_paused ? "Resume" : "Pause";
+                            primary: true;
+                            enabled: root.has_track;
+                            clicked => {
+                                root.toggle_play_pause();
+                            }
+                        }
+
+                        Button {
+                            text: "Next";
+                            enabled: root.can_next;
+                            clicked => {
+                                root.next_track();
+                            }
+                        }
+                    }
+
+                    // Volume Slider
+                    HorizontalLayout {
+                        width: 204px;
+                        spacing: 10px;
+
+                        Text {
+                            text: "Vol";
+                            color: #9aa0b0;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                        }
+
+                        Slider {
+                            width: 112px;
+                            minimum: 0;
+                            maximum: 100;
+                            value <=> root.volume;
+                            changed(val) => {
+                                root.change_volume(val);
+                            }
+                            released(val) => {
+                                root.change_volume(val);
+                            }
+                        }
+
+                        Text {
+                            width: 38px;
+                            text: root.volume_text;
+                            color: #d0d0dc;
+                            font-size: 12px;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                // Row 2: Seek Bar + Timestamps
+                HorizontalLayout {
+                    spacing: 10px;
+
+                    Text {
+                        width: 44px;
+                        text: root.position_text;
+                        color: #b0b0be;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                    }
+
+                    Slider {
+                        horizontal-stretch: 1;
+                        min-width: 120px;
+                        minimum: 0;
+                        maximum: root.duration_secs > 0 ? root.duration_secs : 1;
+                        value <=> root.position_secs;
+                        enabled: root.duration_secs > 0;
+                        changed(val) => {
+                            root.is_seeking = true;
+                            root.preview_seek(val);
+                        }
+                        released(val) => {
+                            root.is_seeking = false;
+                            root.seek_to(val);
+                        }
+                    }
+
+                    Text {
+                        width: 44px;
+                        text: root.duration_text;
+                        color: #b0b0be;
+                        font-size: 12px;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+}

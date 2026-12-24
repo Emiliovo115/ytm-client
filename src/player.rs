@@ -58,6 +58,8 @@ pub enum PlayerEvent {
     Playing {
         track: Track,
     },
+    /// Observed playback properties (`time-pos`, `duration`, `pause`, `volume`) changed.
+    StateChanged,
     RetryingAfter403 {
         detail: String,
     },
@@ -170,6 +172,18 @@ impl Player {
 
     pub async fn resume(&self) -> Result<(), ClientError> {
         self.mpv.resume().await
+    }
+
+    /// Toggles pause state based on the latest observed `pause` property.
+    /// Returns the new paused state (`true` = paused, `false` = playing).
+    pub async fn toggle_pause(&self) -> Result<bool, ClientError> {
+        if self.is_paused {
+            self.mpv.resume().await?;
+            Ok(false)
+        } else {
+            self.mpv.pause().await?;
+            Ok(true)
+        }
     }
 
     pub async fn set_volume(&self, volume: u8) -> Result<(), ClientError> {
@@ -295,7 +309,7 @@ impl Player {
                         self.position_secs = pos;
                     }
                 }
-                None
+                Some(PlayerEvent::StateChanged)
             }
             MpvEvent::LogMessage {
                 prefix,
