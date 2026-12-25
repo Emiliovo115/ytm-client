@@ -2,11 +2,12 @@ use std::collections::VecDeque;
 use std::fmt;
 
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
 use crate::error::{ClientError, HttpErrorCode, detect_http_error};
 use crate::mpv::{MpvClient, MpvEvent, MpvProperty};
 use crate::queue::{Queue, Track};
-use crate::ytdlp;
+use crate::ytdlp::{self, ResolvedStream, StreamCache, StreamFetchError};
 
 const MAX_403_RETRIES: u8 = 1;
 
@@ -71,12 +72,16 @@ pub enum PlayerEvent {
     MpvExited,
 }
 
-/// Coordinates `mpv` playback using `mpv`'s built-in `ytdl_hook`, managing the playback queue,
-/// observed [`PlaybackState`], auto-advance on `eof`, HTTP 429 immediate-stop, and single HTTP 403 retry.
+/// Coordinates `mpv` playback with an in-memory TTL [`StreamCache`], background next-track
+/// prefetching, seamless `ytdl_hook` fallback on cache miss/403, queue auto-advance,
+/// HTTP 429 immediate-stop, and single HTTP 403 retry.
 pub struct Player {
     mpv: MpvClient,
     mpv_events: mpsc::UnboundedReceiver<MpvEvent>,
     queue: Queue,
+    stream_cache: StreamCache,
+    loaded_from_cache: bool,
+    prefetch_task: Option<(String, JoinHandle<Result<ResolvedStream, StreamFetchError>>)>,
     status: PlaybackStatus,
     is_paused: bool,
     volume: u8,
@@ -95,6 +100,9 @@ impl Player {
             mpv,
             mpv_events,
             queue: Queue::new(),
+            stream_cache: StreamCache::default(),
+            loaded_from_cache: false,
+            prefetch_task: None,
             status: PlaybackStatus::Idle,
             is_paused: false,
             volume: 100,
@@ -108,6 +116,7 @@ impl Player {
 
     /// Replaces the queue with `tracks` and starts playing the first track if non-empty.
     pub async fn load_queue(&mut self, tracks: Vec<Track>) -> Result<(), ClientError> {
+        self.abort_prefetch();
         self.queue.set_tracks(tracks);
         if self.queue.is_empty() {
             self.status = PlaybackStatus::Idle;
@@ -135,6 +144,10 @@ impl Player {
             self.load_current_track().await?;
             Ok(true)
         } else {
+            // If a track is already playing and this became the immediate next track, prefetch it.
+            if matches!(self.status, PlaybackStatus::Playing | PlaybackStatus::Paused) {
+                self.maybe_prefetch_next();
+            }
             Ok(false)
         }
     }
@@ -222,24 +235,61 @@ impl Player {
         &self.queue
     }
 
-    /// Cleanly terminates `mpv.exe`.
+    /// Cleanly cancels any background `yt-dlp` prefetch and terminates `mpv.exe`.
     pub async fn shutdown(&mut self) {
+        self.abort_prefetch();
         self.mpv.shutdown().await;
     }
 
     /// Waits for the next high-level [`PlayerEvent`].
     ///
-    /// Property updates (including `time-pos`) are applied silently to internal state
-    /// without emitting noisy CLI events. Cancellation-safe for `tokio::select!`.
+    /// Cancellation-safe for use inside `tokio::select!`.
     pub async fn next_event(&mut self) -> Option<PlayerEvent> {
+        enum PollOutcome {
+            Prefetch(Result<Result<ResolvedStream, StreamFetchError>, tokio::task::JoinError>),
+            Mpv(Option<MpvEvent>),
+        }
+
         loop {
             if let Some(event) = self.queued_events.pop_front() {
                 return Some(event);
             }
 
-            let mpv_evt = self.mpv_events.recv().await?;
-            if let Some(player_evt) = self.handle_mpv_event(mpv_evt).await {
-                return Some(player_evt);
+            if self.prefetch_task.is_some() {
+                let outcome = {
+                    let (_, handle) = self.prefetch_task.as_mut().expect("checked");
+                    let mpv_events = &mut self.mpv_events;
+                    tokio::select! {
+                        biased;
+                        res = handle => PollOutcome::Prefetch(res),
+                        evt = mpv_events.recv() => PollOutcome::Mpv(evt),
+                    }
+                };
+
+                match outcome {
+                    PollOutcome::Prefetch(join_result) => {
+                        let (video_id, _) = self.prefetch_task.take().expect("checked");
+                        if let Some(player_evt) =
+                            self.handle_prefetch_result(video_id, join_result).await
+                        {
+                            return Some(player_evt);
+                        }
+                    }
+                    PollOutcome::Mpv(Some(mpv_evt)) => {
+                        if let Some(player_evt) = self.handle_mpv_event(mpv_evt).await {
+                            return Some(player_evt);
+                        }
+                    }
+                    PollOutcome::Mpv(None) => {
+                        self.abort_prefetch();
+                        return None;
+                    }
+                }
+            } else {
+                let mpv_evt = self.mpv_events.recv().await?;
+                if let Some(player_evt) = self.handle_mpv_event(mpv_evt).await {
+                    return Some(player_evt);
+                }
             }
         }
     }
@@ -250,7 +300,9 @@ impl Player {
         };
         let queue_index = self.queue.current_index().unwrap_or(0);
         let queue_len = self.queue.len();
-        let watch_url = ytdlp::watch_url(&track.video_id)?;
+
+        // Cancel any stale prefetch for another track so it doesn't waste bandwidth.
+        self.abort_prefetch();
 
         self.retry_403_remaining = MAX_403_RETRIES;
         self.pending_mpv_http_error = None;
@@ -258,13 +310,136 @@ impl Player {
         self.duration_secs = None;
         self.status = PlaybackStatus::Loading;
 
-        self.mpv.load_url(&watch_url).await?;
+        if let Some(cached) = self.stream_cache.get(&track.video_id) {
+            self.loaded_from_cache = true;
+            self.mpv
+                .load_direct_url(
+                    &cached.url,
+                    cached.user_agent.as_deref(),
+                    &cached.http_headers,
+                )
+                .await?;
+        } else {
+            self.loaded_from_cache = false;
+            let watch_url = ytdlp::watch_url(&track.video_id)?;
+            self.mpv.load_url(&watch_url).await?;
+        }
+
         self.queued_events.push_back(PlayerEvent::LoadingTrack {
             track,
             queue_index,
             queue_len,
         });
         Ok(())
+    }
+
+    fn abort_prefetch(&mut self) {
+        if let Some((_, handle)) = self.prefetch_task.take() {
+            handle.abort();
+        }
+    }
+
+    fn maybe_prefetch_next(&mut self) {
+        let Some(next_idx) = self.queue.current_index().map(|i| i + 1) else {
+            return;
+        };
+        let Some(next_video_id) = self
+            .queue
+            .tracks()
+            .get(next_idx)
+            .map(|track| track.video_id.clone())
+        else {
+            return;
+        };
+
+        if self.stream_cache.has_fresh_entry(&next_video_id) {
+            return;
+        }
+        if self
+            .prefetch_task
+            .as_ref()
+            .is_some_and(|(id, _)| id == &next_video_id)
+        {
+            return;
+        }
+
+        self.abort_prefetch();
+        let vid = next_video_id.clone();
+        let handle = tokio::spawn(async move { ytdlp::fetch_stream(&vid).await });
+        self.prefetch_task = Some((next_video_id, handle));
+    }
+
+    async fn capture_ytdl_resolved_stream(&mut self, video_id: &str) {
+        if self.loaded_from_cache || self.stream_cache.has_fresh_entry(video_id) {
+            return;
+        }
+
+        let Ok(Some(stream_url)) = self.mpv.get_string_property("stream-open-filename").await
+        else {
+            return;
+        };
+
+        // Only cache direct media URLs resolved by ytdl_hook (never the watch page itself).
+        if !(stream_url.starts_with("http://") || stream_url.starts_with("https://"))
+            || stream_url.contains("youtube.com/watch")
+        {
+            return;
+        }
+
+        let user_agent = self
+            .mpv
+            .get_string_property("user-agent")
+            .await
+            .ok()
+            .flatten()
+            .filter(|ua| !ua.is_empty() && ua != "libmpv");
+
+        let raw_headers = self
+            .mpv
+            .get_string_list_property("http-header-fields")
+            .await
+            .unwrap_or_default();
+        let http_headers: Vec<(String, String)> = raw_headers
+            .into_iter()
+            .filter_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                Some((k.trim().to_string(), v.trim().to_string()))
+            })
+            .collect();
+
+        self.stream_cache.insert(
+            video_id.to_string(),
+            ResolvedStream {
+                url: stream_url,
+                user_agent,
+                http_headers,
+                available_at: None,
+            },
+        );
+    }
+
+    async fn handle_prefetch_result(
+        &mut self,
+        video_id: String,
+        join_result: Result<Result<ResolvedStream, StreamFetchError>, tokio::task::JoinError>,
+    ) -> Option<PlayerEvent> {
+        match join_result {
+            Ok(Ok(stream)) => {
+                self.stream_cache.insert(video_id, stream);
+                None
+            }
+            Ok(Err(StreamFetchError::RateLimited429(detail))) => {
+                self.status = PlaybackStatus::Idle;
+                let _ = self.mpv.stop().await;
+                Some(PlayerEvent::RateLimited429 {
+                    detail: format!("[prefetch/yt-dlp] {detail}"),
+                })
+            }
+            Ok(Err(_)) | Err(_) => {
+                // Non-429 prefetch failures are ignored; playback will fall back to ytdl_hook.
+                None
+            }
+        }
     }
 
     async fn handle_mpv_event(&mut self, event: MpvEvent) -> Option<PlayerEvent> {
@@ -282,10 +457,14 @@ impl Player {
                 } else {
                     PlaybackStatus::Playing
                 };
-                self.queue
-                    .current()
-                    .cloned()
-                    .map(|track| PlayerEvent::Playing { track })
+
+                let current = self.queue.current().cloned();
+                if let Some(ref track) = current {
+                    self.capture_ytdl_resolved_stream(&track.video_id).await;
+                }
+                self.maybe_prefetch_next();
+
+                current.map(|track| PlayerEvent::Playing { track })
             }
             MpvEvent::PropertyChange(prop) => {
                 match prop {
@@ -321,6 +500,7 @@ impl Player {
                     let detail = format!("[{prefix}/{level}] {trimmed}");
                     match http_err {
                         HttpErrorCode::TooManyRequests429 => {
+                            self.abort_prefetch();
                             self.status = PlaybackStatus::Idle;
                             let _ = self.mpv.stop().await;
                             return Some(PlayerEvent::RateLimited429 { detail });
@@ -355,23 +535,25 @@ impl Player {
                 }
 
                 if let Some((HttpErrorCode::Forbidden403, detail)) = recorded_http_err {
-                    if self.retry_403_remaining > 0
-                        && let Some(track) = self.queue.current().cloned()
-                    {
-                        self.retry_403_remaining -= 1;
-                        match ytdlp::watch_url(&track.video_id) {
-                            Ok(watch_url) => {
-                                if let Err(err) = self.mpv.load_url(&watch_url).await {
-                                    self.status = PlaybackStatus::Idle;
-                                    return Some(PlayerEvent::PlaybackError(format!(
-                                        "failed to retry playback after HTTP 403: {err}"
-                                    )));
+                    if let Some(track) = self.queue.current().cloned() {
+                        self.stream_cache.invalidate(&track.video_id);
+                        if self.retry_403_remaining > 0 {
+                            self.retry_403_remaining -= 1;
+                            self.loaded_from_cache = false;
+                            match ytdlp::watch_url(&track.video_id) {
+                                Ok(watch_url) => {
+                                    if let Err(err) = self.mpv.load_url(&watch_url).await {
+                                        self.status = PlaybackStatus::Idle;
+                                        return Some(PlayerEvent::PlaybackError(format!(
+                                            "failed to retry playback after HTTP 403: {err}"
+                                        )));
+                                    }
+                                    return Some(PlayerEvent::RetryingAfter403 { detail });
                                 }
-                                return Some(PlayerEvent::RetryingAfter403 { detail });
-                            }
-                            Err(err) => {
-                                self.status = PlaybackStatus::Idle;
-                                return Some(PlayerEvent::PlaybackError(err.to_string()));
+                                Err(err) => {
+                                    self.status = PlaybackStatus::Idle;
+                                    return Some(PlayerEvent::PlaybackError(err.to_string()));
+                                }
                             }
                         }
                     }
@@ -380,6 +562,22 @@ impl Player {
                     return Some(PlayerEvent::PlaybackError(format!(
                         "HTTP 403 Forbidden (retry exhausted): {detail}"
                     )));
+                }
+
+                // If a cached direct URL failed for any other reason (e.g. expired signature),
+                // invalidate it and fall back cleanly to mpv's ytdl_hook.
+                if reason == "error" && self.loaded_from_cache {
+                    self.loaded_from_cache = false;
+                    if let Some(track) = self.queue.current().cloned() {
+                        self.stream_cache.invalidate(&track.video_id);
+                        if let Ok(watch_url) = ytdlp::watch_url(&track.video_id)
+                            && self.mpv.load_url(&watch_url).await.is_ok()
+                        {
+                            return Some(PlayerEvent::Status(
+                                "Cached stream expired; reloading via ytdl_hook...".to_string(),
+                            ));
+                        }
+                    }
                 }
 
                 if reason == "error" {
@@ -407,9 +605,16 @@ impl Player {
                 None
             }
             MpvEvent::Shutdown | MpvEvent::Disconnected => {
+                self.abort_prefetch();
                 self.status = PlaybackStatus::Idle;
                 Some(PlayerEvent::MpvExited)
             }
         }
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.abort_prefetch();
     }
 }

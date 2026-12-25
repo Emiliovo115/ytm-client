@@ -82,23 +82,33 @@ impl MpvClient {
         );
         let ipc_arg = format!("--input-ipc-server={pipe_name}");
 
-        let mut child = Command::new("mpv.exe")
-            .args([
-                "--no-video",
-                "--idle",
-                "--demuxer-max-bytes=15MiB",
-                "--no-terminal",
-                "--ytdl=yes",
-                "--ytdl-format=bestaudio",
-                "--ytdl-raw-options=no-playlist=,no-cookies=,no-cookies-from-browser=",
-                &ipc_arg,
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(ClientError::MpvSpawn)?;
+        let mut cmd = Command::new("mpv.exe");
+        cmd.args([
+            "--no-video",
+            "--idle",
+            "--demuxer-max-bytes=15MiB",
+            "--no-terminal",
+            "--audio-display=no",
+            "--cover-art-auto=no",
+            "--sub-auto=no",
+            "--cache-pause-initial=no",
+            "--ytdl=yes",
+            "--ytdl-format=bestaudio",
+            "--ytdl-raw-options=no-playlist=,no-cookies=,no-cookies-from-browser=,no-check-formats=,no-warnings=",
+            &ipc_arg,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let mut child = cmd.spawn().map_err(ClientError::MpvSpawn)?;
 
         let pipe = match connect_named_pipe(&pipe_name, &mut child).await {
             Ok(pipe) => pipe,
@@ -170,12 +180,75 @@ impl MpvClient {
         Ok((client, event_rx))
     }
 
-    /// Loads a media URL (such as a YouTube watch URL handled by `ytdl_hook`) into `mpv`,
-    /// replacing any currently playing item.
-    pub async fn load_url(&self, url: &str) -> Result<(), ClientError> {
+    /// Configures HTTP request headers (`user-agent` and `http-header-fields`) in `mpv`.
+    pub async fn set_http_headers(
+        &self,
+        user_agent: Option<&str>,
+        http_headers: &[(String, String)],
+    ) -> Result<(), ClientError> {
+        let ua = user_agent.unwrap_or("libmpv");
+        self.send_command(&[json!("set_property"), json!("user-agent"), json!(ua)])
+            .await?;
+
+        let fields: Vec<String> = http_headers
+            .iter()
+            .filter(|(k, _)| !k.eq_ignore_ascii_case("user-agent"))
+            .map(|(k, v)| format!("{k}: {v}"))
+            .collect();
+        self.send_command(&[
+            json!("set_property"),
+            json!("http-header-fields"),
+            json!(fields),
+        ])
+        .await?;
+
+        Ok(())
+    }
+
+    /// Loads a direct audio stream URL into `mpv` with its required HTTP headers applied first.
+    pub async fn load_direct_url(
+        &self,
+        url: &str,
+        user_agent: Option<&str>,
+        http_headers: &[(String, String)],
+    ) -> Result<(), ClientError> {
+        self.set_http_headers(user_agent, http_headers).await?;
         self.send_command(&[json!("loadfile"), json!(url), json!("replace")])
             .await?;
         Ok(())
+    }
+
+    /// Loads a YouTube watch URL via `mpv`'s built-in `ytdl_hook`, resetting any previously
+    /// applied direct-stream HTTP headers first.
+    pub async fn load_url(&self, url: &str) -> Result<(), ClientError> {
+        self.set_http_headers(None, &[]).await?;
+        self.send_command(&[json!("loadfile"), json!(url), json!("replace")])
+            .await?;
+        Ok(())
+    }
+
+    /// Reads a string property from `mpv` (returns `Ok(None)` if null or non-string).
+    pub async fn get_string_property(&self, name: &str) -> Result<Option<String>, ClientError> {
+        let val = self
+            .send_command(&[json!("get_property"), json!(name)])
+            .await?;
+        Ok(val.as_str().map(ToString::to_string))
+    }
+
+    /// Reads a string-list property from `mpv` (such as `http-header-fields`).
+    pub async fn get_string_list_property(&self, name: &str) -> Result<Vec<String>, ClientError> {
+        let val = self
+            .send_command(&[json!("get_property"), json!(name)])
+            .await?;
+        Ok(val
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default())
     }
 
     /// Stops current playback while keeping `mpv` alive in `--idle` mode.
