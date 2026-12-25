@@ -3,10 +3,13 @@
 
 # Auth, cookies, and secrets (never commit to public repo)
 cookie.txt
+cookie.*
 cookies.txt
+cookies.*
 *.cookies
 browser.json
 oauth.json
+saved_playlists.json
 headers_auth.json
 credentials.json
 token.json

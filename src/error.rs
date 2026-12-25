@@ -76,7 +76,7 @@ pub enum ClientError {
     InvalidVolume(u8),
 
     #[error(
-        "YouTube Music cookies file not found at '{0}'. Export your Cookie header from music.youtube.com into cookies.txt (or pass --cookies <path> / set YTM_COOKIES_PATH)."
+        "YouTube Music cookies file not found at '{0}'. Run 'ytm-client --login' for OAuth, or export cookies into cookies.txt."
     )]
     YtmCookieFileMissing(String),
 
@@ -88,6 +88,9 @@ pub enum ClientError {
 
     #[error("YouTube Music API error: {0}")]
     YtmApiError(String),
+
+    #[error("configuration error: {0}")]
+    Config(String),
 }
 
 #[cfg(test)]

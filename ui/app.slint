@@ -11,6 +11,7 @@ export struct PlaylistRow {
     title: string,
     track_count: string,
     is_active: bool,
+    is_saved: bool,
 }
 
 export component AppWindow inherits Window {
@@ -29,8 +30,10 @@ export component AppWindow inherits Window {
     // Navigation & search state (0 = Queue, 1 = Search)
     in-out property <int> active_tab: 0;
     in-out property <string> search_query: "";
+    in-out property <string> playlist_input: "";
     in property <bool> is_searching: false;
     in property <bool> is_loading_playlists: false;
+    in property <bool> is_adding_playlist: false;
     in property <string> status_message: "";
     in property <bool> status_is_error: false;
 
@@ -51,6 +54,8 @@ export component AppWindow inherits Window {
 
     // Callbacks into Rust/Tokio backend
     callback refresh_playlists();
+    callback add_saved_playlist(string);
+    callback remove_saved_playlist(string);
     callback select_playlist(string);
     callback submit_search(string);
     callback play_search_result(int);
@@ -73,7 +78,7 @@ export component AppWindow inherits Window {
 
             // Left Sidebar: Playlists
             Rectangle {
-                width: 240px;
+                width: 260px;
                 background: #1a1a20;
 
                 VerticalLayout {
@@ -101,8 +106,31 @@ export component AppWindow inherits Window {
                         }
                     }
 
+                    // Pin / load public or unlisted playlist by URL or ID
+                    HorizontalLayout {
+                        spacing: 6px;
+
+                        LineEdit {
+                            horizontal-stretch: 1;
+                            placeholder-text: "Playlist URL or ID...";
+                            text <=> root.playlist_input;
+                            enabled: !root.is_adding_playlist;
+                            accepted(text) => {
+                                root.add_saved_playlist(text);
+                            }
+                        }
+
+                        Button {
+                            text: root.is_adding_playlist ? "..." : "+";
+                            enabled: !root.is_adding_playlist;
+                            clicked => {
+                                root.add_saved_playlist(root.playlist_input);
+                            }
+                        }
+                    }
+
                     if root.playlists.length == 0: Text {
-                        text: root.is_loading_playlists ? "Loading playlists..." : "No playlists loaded.\nClick Refresh with cookies.txt.";
+                        text: root.is_loading_playlists ? "Loading playlists..." : "Paste a public/unlisted playlist URL or ID above, or run --login for account playlists.";
                         color: #8c8c9a;
                         font-size: 12px;
                         wrap: word-wrap;
@@ -116,32 +144,64 @@ export component AppWindow inherits Window {
                             border-radius: 6px;
                             background: pl.is_active ? #2d3748 : (pl_touch.has-hover ? #25252e : transparent);
 
-                            pl_touch := TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => {
-                                    root.select_playlist(pl.id);
-                                }
-                            }
-
-                            VerticalLayout {
+                            HorizontalLayout {
                                 padding-left: 10px;
-                                padding-right: 10px;
-                                alignment: center;
-                                spacing: 2px;
+                                padding-right: 6px;
+                                spacing: 4px;
 
-                                Text {
-                                    text: pl.title;
-                                    color: pl.is_active ? #ffffff : #e2e2ea;
-                                    font-size: 13px;
-                                    font-weight: pl.is_active ? 700 : 500;
-                                    overflow: elide;
+                                Rectangle {
+                                    horizontal-stretch: 1;
+
+                                    pl_touch := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => {
+                                            root.select_playlist(pl.id);
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        alignment: center;
+                                        spacing: 2px;
+
+                                        Text {
+                                            text: pl.title;
+                                            color: pl.is_active ? #ffffff : #e2e2ea;
+                                            font-size: 13px;
+                                            font-weight: pl.is_active ? 700 : 500;
+                                            overflow: elide;
+                                        }
+
+                                        if pl.track_count != "": Text {
+                                            text: pl.track_count;
+                                            color: #8c8c9a;
+                                            font-size: 11px;
+                                            overflow: elide;
+                                        }
+                                    }
                                 }
 
-                                if pl.track_count != "": Text {
-                                    text: pl.track_count;
-                                    color: #8c8c9a;
-                                    font-size: 11px;
-                                    overflow: elide;
+                                if pl.is_saved: Rectangle {
+                                    width: 24px;
+                                    height: 24px;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: 4px;
+                                    background: rm_touch.has-hover ? #4a252c : transparent;
+
+                                    rm_touch := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => {
+                                            root.remove_saved_playlist(pl.id);
+                                        }
+                                    }
+
+                                    Text {
+                                        text: "×";
+                                        color: rm_touch.has-hover ? #ffb4bc : #8c8c9a;
+                                        font-size: 14px;
+                                        font-weight: 700;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
                                 }
                             }
                         }

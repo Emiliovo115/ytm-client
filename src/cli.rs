@@ -1,13 +1,14 @@
 use std::io::{self, BufRead, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use tokio::sync::mpsc;
 
+use ytm_client::config::{self, AuthSource, SavedPlaylist};
 use ytm_client::error::ClientError;
 use ytm_client::player::{PlaybackState, Player, PlayerEvent};
 use ytm_client::queue::{Queue, Track, format_duration};
-use ytm_client::ytm::{PlaylistSummary, YtmClient};
+use ytm_client::ytm::{self, PlaylistSummary, YtmClient};
 
 const DEFAULT_SEARCH_LIMIT: usize = 10;
 
@@ -36,6 +37,8 @@ enum CliCommand {
     PlaySearchIndex(usize),
     Playlists,
     LoadPlaylist(String),
+    SavePlaylist(String),
+    RemovePlaylist(String),
     Queue,
     Status,
     Quit,
@@ -202,12 +205,32 @@ fn parse_command(line: &str) -> CliCommand {
         "playlist" => {
             let mut parts = rest.split_whitespace();
             let Some(arg) = parts.next() else {
-                return CliCommand::Invalid("Usage: playlist <index | playlist_id>".to_string());
+                return CliCommand::Invalid("Usage: playlist <index | id | url>".to_string());
             };
             if parts.next().is_some() {
-                return CliCommand::Invalid("Usage: playlist <index | playlist_id>".to_string());
+                return CliCommand::Invalid("Usage: playlist <index | id | url>".to_string());
             }
             CliCommand::LoadPlaylist(arg.to_string())
+        }
+        "save-playlist" => {
+            let mut parts = rest.split_whitespace();
+            let Some(arg) = parts.next() else {
+                return CliCommand::Invalid("Usage: save-playlist <id | url>".to_string());
+            };
+            if parts.next().is_some() {
+                return CliCommand::Invalid("Usage: save-playlist <id | url>".to_string());
+            }
+            CliCommand::SavePlaylist(arg.to_string())
+        }
+        "remove-playlist" => {
+            let mut parts = rest.split_whitespace();
+            let Some(arg) = parts.next() else {
+                return CliCommand::Invalid("Usage: remove-playlist <index | id>".to_string());
+            };
+            if parts.next().is_some() {
+                return CliCommand::Invalid("Usage: remove-playlist <index | id>".to_string());
+            }
+            CliCommand::RemovePlaylist(arg.to_string())
         }
         _ => CliCommand::Invalid(format!(
             "Unknown command '{trimmed}'. Type 'help' to see available commands."
@@ -277,26 +300,32 @@ fn print_search_results(results: &[Track]) {
     println!("Use 'play <n>' to play now or 'add <n>' to queue.");
 }
 
-fn print_playlists(playlists: &[PlaylistSummary]) {
+fn print_playlists(playlists: &[PlaylistSummary], authenticated: bool) {
     if playlists.is_empty() {
-        println!("No playlists found in your library.");
+        if authenticated {
+            println!("No playlists found.");
+        } else {
+            println!("No saved playlists yet. Use 'save-playlist <url|id>' or run 'ytm-client --login' for account playlists.");
+        }
         return;
     }
 
-    println!("Library playlists ({}):", playlists.len());
+    println!("Playlists ({}):", playlists.len());
     for (idx, pl) in playlists.iter().enumerate() {
+        let tag = if pl.is_saved { " [saved]" } else { "" };
         match &pl.track_count {
-            Some(count) => println!("  {}. {} ({}) [{}]", idx + 1, pl.title, count, pl.id),
-            None => println!("  {}. {} [{}]", idx + 1, pl.title, pl.id),
+            Some(count) => println!("  {}. {} ({}){} [{}]", idx + 1, pl.title, count, tag, pl.id),
+            None => println!("  {}. {}{} [{}]", idx + 1, pl.title, tag, pl.id),
         }
     }
-    println!("Use 'playlist <n>' or 'playlist <id>' to load into the queue.");
+    println!("Use 'playlist <n|id|url>' to load, 'save-playlist <id|url>' to pin, or 'remove-playlist <n|id>' to unpin.");
 }
 
 fn print_help() {
-    println!("Playback: pause | resume | volume <0-100> | next | prev | seek <+10|-10|mm:ss|secs>");
-    println!("Library:  search <query> | play <n> | playlists | playlist <n|id>");
-    println!("Queue:    add <video_id|n> | queue | status | quit");
+    println!("Playback:  pause | resume | volume <0-100> | next | prev | seek <+10|-10|mm:ss|secs>");
+    println!("Library:   search <query> | play <n> | playlists | playlist <n|id|url>");
+    println!("Bookmarks: save-playlist <id|url> | remove-playlist <n|id>");
+    println!("Queue:     add <video_id|n> | queue | status | quit");
 }
 
 fn print_prompt() {
@@ -306,17 +335,14 @@ fn print_prompt() {
 
 async fn ensure_ytm_client<'a>(
     slot: &'a mut Option<YtmClient>,
-    cookies_path: &Path,
-) -> Result<&'a YtmClient, ClientError> {
+    auth_source: &AuthSource,
+) -> Result<&'a mut YtmClient, ClientError> {
     if slot.is_none() {
-        println!(
-            "Connecting to YouTube Music using cookies from '{}'...",
-            cookies_path.display()
-        );
-        let client = YtmClient::from_cookie_file(cookies_path).await?;
+        let client = YtmClient::connect(auth_source).await?;
+        println!("YouTube Music mode: {}", client.auth_mode_label());
         *slot = Some(client);
     }
-    Ok(slot.as_ref().expect("initialized above"))
+    Ok(slot.as_mut().expect("initialized above"))
 }
 
 /// Spawns a detached OS thread to read lines from stdin so shutdown (`Ctrl+C`, `quit`, HTTP 429)
@@ -380,7 +406,7 @@ async fn wait_for_termination_signal() {
 }
 
 /// Runs the interactive CLI mode on a single-threaded Tokio runtime.
-pub fn run(cookies_path: PathBuf, video_ids: Vec<String>) -> ExitCode {
+pub fn run(explicit_cookies: Option<PathBuf>, video_ids: Vec<String>) -> ExitCode {
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -392,10 +418,13 @@ pub fn run(cookies_path: PathBuf, video_ids: Vec<String>) -> ExitCode {
         }
     };
 
-    rt.block_on(run_async(cookies_path, video_ids))
+    rt.block_on(run_async(explicit_cookies, video_ids))
 }
 
-async fn run_async(cookies_path: PathBuf, video_ids: Vec<String>) -> ExitCode {
+async fn run_async(explicit_cookies: Option<PathBuf>, video_ids: Vec<String>) -> ExitCode {
+    let auth_source = config::resolve_auth_source(explicit_cookies.as_deref());
+    let saved_path = config::saved_playlists_path();
+
     let mut initial_tracks = Vec::with_capacity(video_ids.len());
     for id in &video_ids {
         match Track::from_video_id(id) {
@@ -425,13 +454,17 @@ async fn run_async(cookies_path: PathBuf, video_ids: Vec<String>) -> ExitCode {
 
     print_help();
     if video_ids.is_empty() {
-        println!("Started in idle mode. Use 'search <query>', 'playlists', or 'add <video_id>'.");
+        println!(
+            "Started in idle mode. Use 'search <query>', 'playlists', 'save-playlist <url|id>', or 'add <video_id>'."
+        );
     }
     print_prompt();
 
     let mut ytm_client: Option<YtmClient> = None;
     let mut last_search: Vec<Track> = Vec::new();
-    let mut last_playlists: Vec<PlaylistSummary> = Vec::new();
+    let mut last_playlists: Vec<PlaylistSummary> = config::load_saved_playlists(&saved_path)
+        .map(|saved| ytm::merge_playlists(&[], &saved))
+        .unwrap_or_default();
 
     let mut stdin_rx = spawn_stdin_reader();
     let shutdown_signal = wait_for_termination_signal();
@@ -540,7 +573,7 @@ async fn run_async(cookies_path: PathBuf, video_ids: Vec<String>) -> ExitCode {
                         }
                     }
                     CliCommand::Search(query) => {
-                        match ensure_ytm_client(&mut ytm_client, &cookies_path).await {
+                        match ensure_ytm_client(&mut ytm_client, &auth_source).await {
                             Ok(client) => match client.search_songs(&query, DEFAULT_SEARCH_LIMIT).await {
                                 Ok(results) => {
                                     last_search = results;
@@ -568,15 +601,86 @@ async fn run_async(cookies_path: PathBuf, video_ids: Vec<String>) -> ExitCode {
                         }
                     }
                     CliCommand::Playlists => {
-                        match ensure_ytm_client(&mut ytm_client, &cookies_path).await {
-                            Ok(client) => match client.library_playlists().await {
-                                Ok(playlists) => {
-                                    last_playlists = playlists;
-                                    print_playlists(&last_playlists);
+                        let saved = config::load_saved_playlists(&saved_path).unwrap_or_default();
+                        match ensure_ytm_client(&mut ytm_client, &auth_source).await {
+                            Ok(client) => {
+                                let authenticated = client.is_authenticated();
+                                match client.library_playlists().await {
+                                    Ok(library) => {
+                                        last_playlists = ytm::merge_playlists(&library, &saved);
+                                        print_playlists(&last_playlists, authenticated);
+                                    }
+                                    Err(err) => eprintln!("Failed to load playlists: {err}"),
                                 }
-                                Err(err) => eprintln!("Failed to load playlists: {err}"),
+                            }
+                            Err(err) => eprintln!("{err}"),
+                        }
+                    }
+                    CliCommand::SavePlaylist(input) => {
+                        match ensure_ytm_client(&mut ytm_client, &auth_source).await {
+                            Ok(client) => match client.playlist_summary(&input).await {
+                                Ok(summary) => {
+                                    match config::upsert_saved_playlist(
+                                        &saved_path,
+                                        SavedPlaylist {
+                                            id: summary.id.clone(),
+                                            title: summary.title.clone(),
+                                            track_count: summary.track_count.clone(),
+                                        },
+                                    ) {
+                                        Ok(updated) => {
+                                            println!(
+                                                "Saved playlist '{}' [{}] to '{}'.",
+                                                summary.title,
+                                                summary.id,
+                                                saved_path.display()
+                                            );
+                                            let existing_lib: Vec<PlaylistSummary> = last_playlists
+                                                .iter()
+                                                .filter(|p| !p.is_saved)
+                                                .cloned()
+                                                .collect();
+                                            last_playlists = ytm::merge_playlists(&existing_lib, &updated);
+                                        }
+                                        Err(err) => eprintln!("{err}"),
+                                    }
+                                }
+                                Err(err) => eprintln!("Failed to resolve playlist: {err}"),
                             },
                             Err(err) => eprintln!("{err}"),
+                        }
+                    }
+                    CliCommand::RemovePlaylist(arg) => {
+                        let target_id = if let Ok(idx) = parse_one_based_index(&arg, "") {
+                            match last_playlists.get(idx) {
+                                Some(pl) if pl.is_saved => Some(pl.id.clone()),
+                                Some(pl) => {
+                                    eprintln!("'{}' is a synced account playlist and cannot be unpinned locally.", pl.title);
+                                    None
+                                }
+                                None => {
+                                    eprintln!("Invalid playlist index {arg}. Run 'playlists' first.");
+                                    None
+                                }
+                            }
+                        } else {
+                            ytm::parse_playlist_id(&arg).ok().or(Some(arg))
+                        };
+
+                        if let Some(id) = target_id {
+                            match config::remove_saved_playlist(&saved_path, &id) {
+                                Ok((updated, true)) => {
+                                    println!("Removed saved playlist [{id}].");
+                                    let existing_lib: Vec<PlaylistSummary> = last_playlists
+                                        .iter()
+                                        .filter(|p| !p.is_saved)
+                                        .cloned()
+                                        .collect();
+                                    last_playlists = ytm::merge_playlists(&existing_lib, &updated);
+                                }
+                                Ok((_, false)) => println!("No locally saved playlist found for '{id}'."),
+                                Err(err) => eprintln!("{err}"),
+                            }
                         }
                     }
                     CliCommand::LoadPlaylist(arg) => {
@@ -585,7 +689,7 @@ async fn run_async(cookies_path: PathBuf, video_ids: Vec<String>) -> ExitCode {
                                 Some((pl.id.clone(), pl.title.clone()))
                             } else {
                                 eprintln!(
-                                    "Invalid playlist index {arg}. Run 'playlists' first or pass a playlist ID."
+                                    "Invalid playlist index {arg}. Run 'playlists' first or pass a playlist ID/URL."
                                 );
                                 None
                             }
@@ -594,7 +698,7 @@ async fn run_async(cookies_path: PathBuf, video_ids: Vec<String>) -> ExitCode {
                         };
 
                         if let Some((playlist_id, display_name)) = resolved {
-                            match ensure_ytm_client(&mut ytm_client, &cookies_path).await {
+                            match ensure_ytm_client(&mut ytm_client, &auth_source).await {
                                 Ok(client) => {
                                     println!("Fetching tracks for playlist '{display_name}'...");
                                     match client.playlist_tracks(&playlist_id).await {
@@ -726,8 +830,16 @@ mod tests {
             CliCommand::LoadPlaylist("2".to_string())
         );
         assert_eq!(
-            parse_command("playlist PLabc123"),
-            CliCommand::LoadPlaylist("PLabc123".to_string())
+            parse_command("playlist https://music.youtube.com/playlist?list=PLabc123"),
+            CliCommand::LoadPlaylist("https://music.youtube.com/playlist?list=PLabc123".to_string())
+        );
+        assert_eq!(
+            parse_command("save-playlist PLabc123"),
+            CliCommand::SavePlaylist("PLabc123".to_string())
+        );
+        assert_eq!(
+            parse_command("remove-playlist 1"),
+            CliCommand::RemovePlaylist("1".to_string())
         );
         assert_eq!(
             parse_command("add dQw4w9WgXcQ"),
@@ -776,5 +888,7 @@ mod tests {
         assert!(matches!(parse_command("search"), CliCommand::Invalid(_)));
         assert!(matches!(parse_command("play 0"), CliCommand::Invalid(_)));
         assert!(matches!(parse_command("playlist"), CliCommand::Invalid(_)));
+        assert!(matches!(parse_command("save-playlist"), CliCommand::Invalid(_)));
+        assert!(matches!(parse_command("remove-playlist"), CliCommand::Invalid(_)));
     }
 }

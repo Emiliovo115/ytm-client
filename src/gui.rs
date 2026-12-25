@@ -1,14 +1,15 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::rc::Rc;
 
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel, Weak};
 use tokio::sync::mpsc;
 
+use ytm_client::config::{self, AuthSource, SavedPlaylist};
 use ytm_client::error::ClientError;
 use ytm_client::player::{PlaybackState, Player, PlayerEvent};
 use ytm_client::queue::{Queue, Track, format_duration};
-use ytm_client::ytm::{PlaylistSummary, YtmClient};
+use ytm_client::ytm::{self, PlaylistSummary, YtmClient};
 
 slint::include_modules!();
 
@@ -16,6 +17,8 @@ const GUI_SEARCH_LIMIT: usize = 20;
 
 enum UiCommand {
     RefreshPlaylists,
+    AddSavedPlaylist(String),
+    RemoveSavedPlaylist(String),
     LoadPlaylist(String),
     Search(String),
     PlaySearchResult(usize),
@@ -31,7 +34,7 @@ enum UiCommand {
 
 /// Runs the Slint desktop GUI on the main thread and bridges to a single-threaded
 /// Tokio worker thread hosting [`Player`] and [`YtmClient`].
-pub fn run(cookies_path: PathBuf, video_ids: Vec<String>) -> ExitCode {
+pub fn run(explicit_cookies: Option<PathBuf>, video_ids: Vec<String>) -> ExitCode {
     let ui = match AppWindow::new() {
         Ok(ui) => ui,
         Err(err) => {
@@ -58,7 +61,7 @@ pub fn run(cookies_path: PathBuf, video_ids: Vec<String>) -> ExitCode {
                     return;
                 }
             };
-            rt.block_on(backend_loop(ui_weak, cookies_path, video_ids, cmd_rx));
+            rt.block_on(backend_loop(ui_weak, explicit_cookies, video_ids, cmd_rx));
         });
 
     let run_result = ui.run();
@@ -84,6 +87,18 @@ fn wire_callbacks(ui: &AppWindow, cmd_tx: &mpsc::UnboundedSender<UiCommand>) {
         let tx = cmd_tx.clone();
         ui.on_refresh_playlists(move || {
             let _ = tx.send(UiCommand::RefreshPlaylists);
+        });
+    }
+    {
+        let tx = cmd_tx.clone();
+        ui.on_add_saved_playlist(move |input| {
+            let _ = tx.send(UiCommand::AddSavedPlaylist(input.to_string()));
+        });
+    }
+    {
+        let tx = cmd_tx.clone();
+        ui.on_remove_saved_playlist(move |playlist_id| {
+            let _ = tx.send(UiCommand::RemoveSavedPlaylist(playlist_id.to_string()));
         });
     }
     {
@@ -183,18 +198,18 @@ fn wire_callbacks(ui: &AppWindow, cmd_tx: &mpsc::UnboundedSender<UiCommand>) {
 
 async fn ensure_ytm_client<'a>(
     slot: &'a mut Option<YtmClient>,
-    cookies_path: &Path,
-) -> Result<&'a YtmClient, ClientError> {
+    auth_source: &AuthSource,
+) -> Result<&'a mut YtmClient, ClientError> {
     if slot.is_none() {
-        let client = YtmClient::from_cookie_file(cookies_path).await?;
+        let client = YtmClient::connect(auth_source).await?;
         *slot = Some(client);
     }
-    Ok(slot.as_ref().expect("initialized above"))
+    Ok(slot.as_mut().expect("initialized above"))
 }
 
 async fn backend_loop(
     ui_weak: Weak<AppWindow>,
-    cookies_path: PathBuf,
+    explicit_cookies: Option<PathBuf>,
     video_ids: Vec<String>,
     mut cmd_rx: mpsc::UnboundedReceiver<UiCommand>,
 ) {
@@ -210,11 +225,27 @@ async fn backend_loop(
         }
     };
 
+    let auth_source = config::resolve_auth_source(explicit_cookies.as_deref());
+    let saved_path = config::saved_playlists_path();
+
     let mut ytm_client: Option<YtmClient> = None;
     let mut last_search: Vec<Track> = Vec::new();
-    let mut last_playlists: Vec<PlaylistSummary> = Vec::new();
+    let mut library_playlists: Vec<PlaylistSummary> = Vec::new();
+    let mut saved_playlists: Vec<SavedPlaylist> = match config::load_saved_playlists(&saved_path) {
+        Ok(list) => list,
+        Err(err) => {
+            set_status(&ui_weak, err.to_string(), true);
+            Vec::new()
+        }
+    };
     let mut active_playlist_id: Option<String> = None;
     let mut last_sent_volume: Option<u8> = None;
+
+    // Immediately show any locally saved playlists in the sidebar.
+    if !saved_playlists.is_empty() {
+        let merged = ytm::merge_playlists(&library_playlists, &saved_playlists);
+        push_playlists_model(&ui_weak, &merged, active_playlist_id.as_deref());
+    }
 
     // Load any video IDs supplied on the command line.
     if !video_ids.is_empty() {
@@ -239,23 +270,21 @@ async fn backend_loop(
         }
     }
 
-    // Automatically populate library playlists on startup if cookies exist.
-    if cookies_path.exists() {
+    // Load account library playlists on startup if authenticated, or initialize NoAuth cleanly.
+    if !matches!(auth_source, AuthSource::Unauthenticated) {
         load_playlists_into_ui(
             &ui_weak,
             &mut ytm_client,
-            &cookies_path,
-            &mut last_playlists,
+            &auth_source,
+            &mut library_playlists,
+            &saved_playlists,
             active_playlist_id.as_deref(),
         )
         .await;
     } else if video_ids.is_empty() {
         set_status(
             &ui_weak,
-            format!(
-                "Add '{}' to browse playlists and search YouTube Music.",
-                cookies_path.display()
-            ),
+            "Unauthenticated mode — search & public/unlisted playlists ready (run 'ytm-client --login' for account playlists).".to_string(),
             false,
         );
     }
@@ -270,23 +299,124 @@ async fn backend_loop(
                 match cmd {
                     UiCommand::Shutdown => break,
                     UiCommand::RefreshPlaylists => {
+                        if let Ok(reloaded) = config::load_saved_playlists(&saved_path) {
+                            saved_playlists = reloaded;
+                        }
                         load_playlists_into_ui(
                             &ui_weak,
                             &mut ytm_client,
-                            &cookies_path,
-                            &mut last_playlists,
+                            &auth_source,
+                            &mut library_playlists,
+                            &saved_playlists,
                             active_playlist_id.as_deref(),
                         ).await;
                     }
+                    UiCommand::AddSavedPlaylist(input) => {
+                        let trimmed = input.trim().to_string();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        set_adding_playlist(&ui_weak, true);
+                        set_status(&ui_weak, "Resolving playlist...".to_string(), false);
+
+                        match ensure_ytm_client(&mut ytm_client, &auth_source).await {
+                            Ok(client) => match client.playlist_summary(&trimmed).await {
+                                Ok(summary) => {
+                                    let already_in_library = library_playlists.iter().any(|p| p.id == summary.id);
+                                    if !already_in_library {
+                                        match config::upsert_saved_playlist(
+                                            &saved_path,
+                                            SavedPlaylist {
+                                                id: summary.id.clone(),
+                                                title: summary.title.clone(),
+                                                track_count: summary.track_count.clone(),
+                                            },
+                                        ) {
+                                            Ok(updated) => {
+                                                saved_playlists = updated;
+                                            }
+                                            Err(err) => {
+                                                set_status(&ui_weak, err.to_string(), true);
+                                            }
+                                        }
+                                    }
+
+                                    clear_playlist_input(&ui_weak);
+                                    let playlist_id = summary.id.clone();
+                                    let title = summary.title.clone();
+
+                                    match client.playlist_tracks(&playlist_id).await {
+                                        Ok(tracks) if tracks.is_empty() => {
+                                            let merged = ytm::merge_playlists(&library_playlists, &saved_playlists);
+                                            push_playlists_model(&ui_weak, &merged, active_playlist_id.as_deref());
+                                            set_status(
+                                                &ui_weak,
+                                                format!("Saved '{title}', but it has no playable tracks."),
+                                                false,
+                                            );
+                                        }
+                                        Ok(tracks) => {
+                                            let count = tracks.len();
+                                            active_playlist_id = Some(playlist_id);
+                                            let merged = ytm::merge_playlists(&library_playlists, &saved_playlists);
+                                            push_playlists_model(&ui_weak, &merged, active_playlist_id.as_deref());
+                                            if let Err(err) = player.load_queue(tracks).await {
+                                                set_status(&ui_weak, format!("Failed to start playlist: {err}"), true);
+                                            } else {
+                                                push_queue_model(&ui_weak, player.queue());
+                                                push_playback_state(&ui_weak, &player.state(), player.queue());
+                                                set_active_tab(&ui_weak, 0);
+                                                set_status(
+                                                    &ui_weak,
+                                                    format!("Saved & loaded {count} track(s) from '{title}'."),
+                                                    false,
+                                                );
+                                            }
+                                        }
+                                        Err(err) => {
+                                            let merged = ytm::merge_playlists(&library_playlists, &saved_playlists);
+                                            push_playlists_model(&ui_weak, &merged, active_playlist_id.as_deref());
+                                            set_status(
+                                                &ui_weak,
+                                                format!("Saved '{title}', but failed to load tracks: {err}"),
+                                                true,
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    set_status(&ui_weak, format!("Could not add playlist: {err}"), true);
+                                }
+                            },
+                            Err(err) => set_status(&ui_weak, err.to_string(), true),
+                        }
+                        set_adding_playlist(&ui_weak, false);
+                    }
+                    UiCommand::RemoveSavedPlaylist(playlist_id) => {
+                        match config::remove_saved_playlist(&saved_path, &playlist_id) {
+                            Ok((updated, true)) => {
+                                saved_playlists = updated;
+                                if active_playlist_id.as_deref() == Some(playlist_id.as_str()) {
+                                    active_playlist_id = None;
+                                }
+                                let merged = ytm::merge_playlists(&library_playlists, &saved_playlists);
+                                push_playlists_model(&ui_weak, &merged, active_playlist_id.as_deref());
+                                set_status(&ui_weak, "Removed saved playlist.".to_string(), false);
+                            }
+                            Ok((_, false)) => {}
+                            Err(err) => set_status(&ui_weak, err.to_string(), true),
+                        }
+                    }
                     UiCommand::LoadPlaylist(playlist_id) => {
-                        let title = last_playlists
+                        let merged_now = ytm::merge_playlists(&library_playlists, &saved_playlists);
+                        let title = merged_now
                             .iter()
                             .find(|p| p.id == playlist_id)
                             .map(|p| p.title.clone())
                             .unwrap_or_else(|| playlist_id.clone());
                         set_status(&ui_weak, format!("Loading playlist '{title}'..."), false);
 
-                        match ensure_ytm_client(&mut ytm_client, &cookies_path).await {
+                        match ensure_ytm_client(&mut ytm_client, &auth_source).await {
                             Ok(client) => match client.playlist_tracks(&playlist_id).await {
                                 Ok(tracks) if tracks.is_empty() => {
                                     set_status(
@@ -298,9 +428,10 @@ async fn backend_loop(
                                 Ok(tracks) => {
                                     let count = tracks.len();
                                     active_playlist_id = Some(playlist_id);
+                                    let merged = ytm::merge_playlists(&library_playlists, &saved_playlists);
                                     push_playlists_model(
                                         &ui_weak,
-                                        &last_playlists,
+                                        &merged,
                                         active_playlist_id.as_deref(),
                                     );
                                     if let Err(err) = player.load_queue(tracks).await {
@@ -339,7 +470,7 @@ async fn backend_loop(
                         set_searching(&ui_weak, true);
                         set_status(&ui_weak, format!("Searching '{trimmed}'..."), false);
 
-                        match ensure_ytm_client(&mut ytm_client, &cookies_path).await {
+                        match ensure_ytm_client(&mut ytm_client, &auth_source).await {
                             Ok(client) => match client.search_songs(&trimmed, GUI_SEARCH_LIMIT).await {
                                 Ok(results) => {
                                     let count = results.len();
@@ -363,7 +494,8 @@ async fn backend_loop(
                         if let Some(track) = last_search.get(idx).cloned() {
                             let label = track.display_label();
                             active_playlist_id = None;
-                            push_playlists_model(&ui_weak, &last_playlists, None);
+                            let merged = ytm::merge_playlists(&library_playlists, &saved_playlists);
+                            push_playlists_model(&ui_weak, &merged, None);
                             if let Err(err) = player.load_queue(vec![track]).await {
                                 set_status(&ui_weak, format!("Failed to play '{label}': {err}"), true);
                             } else {
@@ -510,28 +642,45 @@ async fn backend_loop(
 async fn load_playlists_into_ui(
     ui_weak: &Weak<AppWindow>,
     ytm_client: &mut Option<YtmClient>,
-    cookies_path: &Path,
-    last_playlists: &mut Vec<PlaylistSummary>,
+    auth_source: &AuthSource,
+    library_playlists: &mut Vec<PlaylistSummary>,
+    saved_playlists: &[SavedPlaylist],
     active_playlist_id: Option<&str>,
 ) {
     set_loading_playlists(ui_weak, true);
-    match ensure_ytm_client(ytm_client, cookies_path).await {
-        Ok(client) => match client.library_playlists().await {
-            Ok(playlists) => {
-                let count = playlists.len();
-                *last_playlists = playlists;
-                push_playlists_model(ui_weak, last_playlists, active_playlist_id);
-                set_status(
-                    ui_weak,
-                    format!("Loaded {count} library playlist(s)."),
-                    false,
-                );
+    match ensure_ytm_client(ytm_client, auth_source).await {
+        Ok(client) => {
+            let mode = client.auth_mode_label();
+            let authenticated = client.is_authenticated();
+            match client.library_playlists().await {
+                Ok(playlists) => {
+                    let lib_count = playlists.len();
+                    *library_playlists = playlists;
+                    let merged = ytm::merge_playlists(library_playlists, saved_playlists);
+                    push_playlists_model(ui_weak, &merged, active_playlist_id);
+                    let status = if authenticated {
+                        format!(
+                            "Connected via {mode}: {lib_count} library playlist(s), {} saved.",
+                            saved_playlists.len()
+                        )
+                    } else {
+                        format!(
+                            "Unauthenticated mode: {} saved playlist(s). Paste a playlist URL/ID or run 'ytm-client --login'.",
+                            saved_playlists.len()
+                        )
+                    };
+                    set_status(ui_weak, status, false);
+                }
+                Err(err) => {
+                    let merged = ytm::merge_playlists(library_playlists, saved_playlists);
+                    push_playlists_model(ui_weak, &merged, active_playlist_id);
+                    set_status(ui_weak, format!("Failed to load playlists: {err}"), true);
+                }
             }
-            Err(err) => {
-                set_status(ui_weak, format!("Failed to load playlists: {err}"), true);
-            }
-        },
+        }
         Err(err) => {
+            let merged = ytm::merge_playlists(library_playlists, saved_playlists);
+            push_playlists_model(ui_weak, &merged, active_playlist_id);
             set_status(ui_weak, err.to_string(), true);
         }
     }
@@ -630,6 +779,7 @@ fn push_playlists_model(
             title: SharedString::from(pl.title.as_str()),
             track_count: SharedString::from(pl.track_count.as_deref().unwrap_or("")),
             is_active: active_id == Some(pl.id.as_str()),
+            is_saved: pl.is_saved,
         })
         .collect();
 
@@ -666,6 +816,24 @@ fn set_loading_playlists(ui_weak: &Weak<AppWindow>, loading: bool) {
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(app) = weak.upgrade() {
             app.set_is_loading_playlists(loading);
+        }
+    });
+}
+
+fn set_adding_playlist(ui_weak: &Weak<AppWindow>, adding: bool) {
+    let weak = ui_weak.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(app) = weak.upgrade() {
+            app.set_is_adding_playlist(adding);
+        }
+    });
+}
+
+fn clear_playlist_input(ui_weak: &Weak<AppWindow>) {
+    let weak = ui_weak.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(app) = weak.upgrade() {
+            app.set_playlist_input(SharedString::new());
         }
     });
 }
